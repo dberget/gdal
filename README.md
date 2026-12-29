@@ -19,6 +19,8 @@ GDAL - Geospatial Data Abstraction Library
 > It applies to 8 and 16-bit integers, and for `average` to Float32. Other types, densities and boxes over the antimeridian go the original way, and so do the other resampling methods.
 >
 > The pixels were the same in nearly all of the cases compared. The exceptions are exact ties in `average`, where the last digit can differ: 24 of 9.4 million pixels in one UInt16 case (by 1), 2,479 of 3.2 million in one Float32 case and 3 of 1 million in another (by 0.00003).
+>
+> GDAL's own test suite (`autotest`) has not been run on this change, and neither it nor the times were checked on arm64.
 
 [![Build Status](https://github.com/OSGeo/gdal/actions/workflows/linux_build.yml/badge.svg)](https://github.com/osgeo/gdal/actions?query=workflow%3A%22Linux+Builds%22+branch%3Amaster)
 [![Build Status](https://github.com/OSGeo/gdal/actions/workflows/macos.yml/badge.svg)](https://github.com/osgeo/gdal/actions?query=workflow%3A%22MacOS+build%22+branch%3Amaster)
