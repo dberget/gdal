@@ -6757,6 +6757,19 @@ static void GWKAverageOrModeComputeLineCoords(
 /*              GWKAverageOrModeComputeSourceCoords()                   */
 /************************************************************************/
 
+// max(floor(x), 0) for x that fits an int
+static inline int GWKFloorNotNegative(double x)
+{
+    return x > 0 ? static_cast<int>(x) : 0;
+}
+
+// ceil(x) for x that fits an int
+static inline int GWKCeilToInt(double x)
+{
+    const int i = static_cast<int>(x);
+    return i + (static_cast<double>(i) < x ? 1 : 0);
+}
+
 static bool GWKAverageOrModeComputeSourceCoords(
     const GWKJobStruct *psJob, double *padfX, double *padfX2, double *padfY,
     double *padfY2, int iDstX, int iDstY, int nXMargin, int nYMargin,
@@ -6836,9 +6849,9 @@ static bool GWKAverageOrModeComputeSourceCoords(
     // Check that [dfXMin, dfXMax] intersect with [0,nSrcXSize] with a tolerance
     if (!(dfXMax > -EPSILON && dfXMin < nSrcXSize + EPSILON))
         return false;
-    iSrcXMin = static_cast<int>(std::max(floor(dfXMin + EPSILON), 0.0));
-    iSrcXMax = static_cast<int>(
-        std::min(ceil(dfXMax - EPSILON), static_cast<double>(INT_MAX)));
+    iSrcXMin = GWKFloorNotNegative(dfXMin + EPSILON);
+    iSrcXMax = GWKCeilToInt(
+        std::min(dfXMax - EPSILON, static_cast<double>(INT_MAX)));
     if (!bWrapOverX)
         iSrcXMax = std::min(iSrcXMax, nSrcXSize);
     if (iSrcXMin == iSrcXMax && iSrcXMax < nSrcXSize)
@@ -6851,8 +6864,8 @@ static bool GWKAverageOrModeComputeSourceCoords(
     // Check that [dfYMin, dfYMax] intersect with [0,nSrcYSize] with a tolerance
     if (!(dfYMax > -EPSILON && dfYMin < nSrcYSize + EPSILON))
         return false;
-    iSrcYMin = static_cast<int>(std::max(floor(dfYMin + EPSILON), 0.0));
-    iSrcYMax = std::min(static_cast<int>(ceil(dfYMax - EPSILON)), nSrcYSize);
+    iSrcYMin = GWKFloorNotNegative(dfYMin + EPSILON);
+    iSrcYMax = std::min(GWKCeilToInt(dfYMax - EPSILON), nSrcYSize);
     if (iSrcYMin == iSrcYMax && iSrcYMax < nSrcYSize)
         iSrcYMax++;
 
@@ -7415,6 +7428,170 @@ static void GWKModeComplexType(GWKJobStruct *psJob)
 /************************************************************************/
 
 // Overall logic based on GWKGeneralCaseThread().
+// Box of source pixels [nX0,nX1[ x [nY0,nY1[ of one target pixel, with the
+// part of its first and last column and row that lies inside.
+struct GWKBox
+{
+    int nX0, nX1, nY0, nY1;
+    double dfFirst, dfLast, dfTop, dfLow;
+};
+
+static inline bool GWKIsValid(const GUInt32 *panValid, GPtrDiff_t i)
+{
+    return ((panValid[i >> 5] >> (i & 31)) & 1) != 0;
+}
+
+// Is one of the nCount (1 to 32) pixels from i on not valid?
+static inline bool GWKHasHole(const GUInt32 *panValid, GPtrDiff_t i, int nCount)
+{
+    const uint64_t nBits =
+        panValid[i >> 5] |
+        (static_cast<uint64_t>(panValid[(i + nCount - 1) >> 5]) << 32);
+    return (~(nBits >> (i & 31)) << (64 - nCount)) != 0;
+}
+
+// Average over a box with one division. Returns false without valid pixel.
+template <class T>
+static bool GWKBoxAverage(const T *pSrc, const GUInt32 *panValid, int nWidth,
+                          const GWKBox &box, double &dfValue)
+{
+    const int nCols = box.nX1 - box.nX0;
+    const int nRows = box.nY1 - box.nY0;
+    const GPtrDiff_t nStart =
+        box.nX0 + static_cast<GPtrDiff_t>(box.nY0) * nWidth;
+
+    if (nCols <= 2 && nRows <= 2)
+    {
+        const GPtrDiff_t nRight = nCols - 1;
+        const GPtrDiff_t nDown = nRows == 2 ? nWidth : 0;
+        if (!panValid || (GWKIsValid(panValid, nStart) &&
+                          GWKIsValid(panValid, nStart + nRight) &&
+                          GWKIsValid(panValid, nStart + nDown) &&
+                          GWKIsValid(panValid, nStart + nDown + nRight)))
+        {
+            const T *p = pSrc + nStart;
+            const double dfR = nCols == 1 ? 0.0 : box.dfLast;
+            const double dfB = nRows == 1 ? 0.0 : box.dfLow;
+            dfValue = (box.dfTop * (box.dfFirst * double(p[0]) +
+                                     dfR * double(p[nRight])) +
+                       dfB * (box.dfFirst * double(p[nDown]) +
+                              dfR * double(p[nDown + nRight]))) /
+                      ((box.dfFirst + dfR) * (box.dfTop + dfB));
+            return true;
+        }
+    }
+
+    const double dfAcross =
+        nCols == 1 ? box.dfFirst : box.dfFirst + box.dfLast + (nCols - 2);
+    double dfTotal = 0;
+    double dfSum = 0;
+    for (int iRow = 0; iRow < nRows; iRow++)
+    {
+        const double dfWeightY =
+            iRow == 0 ? box.dfTop : iRow == nRows - 1 ? box.dfLow : 1.0;
+        const GPtrDiff_t nRow = nStart + static_cast<GPtrDiff_t>(iRow) * nWidth;
+        const T *p = pSrc + nRow;
+        bool bHoles = false;
+        if (panValid)
+        {
+            for (int i = 0; i < nCols && !bHoles; i += 32)
+                bHoles = GWKHasHole(panValid, nRow + i,
+                                    std::min(32, nCols - i));
+        }
+        if (!bHoles)
+        {
+            double dfRow = box.dfFirst * double(p[0]);
+            if (nCols > 1)
+            {
+                // whole numbers add up exactly in any order, decimals keep theirs
+                using Sum =
+                    std::conditional_t<std::is_integral_v<T>, int64_t, double>;
+                Sum inside = 0;
+                for (int i = 1; i < nCols - 1; i++)
+                    inside += static_cast<Sum>(p[i]);
+                dfRow += static_cast<double>(inside) + box.dfLast * double(p[nCols - 1]);
+            }
+            dfTotal += dfWeightY * dfAcross;
+            dfSum += dfWeightY * dfRow;
+        }
+        else
+        {
+            for (int i = 0; i < nCols; i++)
+            {
+                if (GWKIsValid(panValid, nRow + i))
+                {
+                    const double dfWeight =
+                        dfWeightY * (i == 0           ? box.dfFirst
+                                     : i == nCols - 1 ? box.dfLast
+                                                      : 1.0);
+                    dfTotal += dfWeight;
+                    dfSum += dfWeight * double(p[i]);
+                }
+            }
+        }
+    }
+    if (!(dfTotal > 0))
+        return false;
+    dfValue = dfSum / dfTotal;
+    return true;
+}
+
+// 1: all pixels of the box hold nValue, and one of them at least is valid;
+// 0: they do, and none is valid; -1: there are several values.
+template <class T>
+static int GWKBoxHasOneValue(const T *pSrc, const GUInt32 *panValid, int nWidth,
+                             const GWKBox &box, int &nValue)
+{
+    GPtrDiff_t nRow = box.nX0 + static_cast<GPtrDiff_t>(box.nY0) * nWidth;
+    const int nCols = box.nX1 - box.nX0;
+    const T one = pSrc[nRow];
+    bool bAny = !panValid;
+    for (int iY = box.nY0; iY < box.nY1; iY++, nRow += nWidth)
+    {
+        for (int i = 0; i < nCols; i++)
+        {
+            if (pSrc[nRow + i] != one)
+                return -1;
+            bAny = bAny || GWKIsValid(panValid, nRow + i);
+        }
+    }
+    nValue = one;
+    return bAny ? 1 : 0;
+}
+
+// Back to 0: the counts of the values in the box, and no others.
+template <class T>
+static void GWKBoxClearCounts(const T *pSrc, int nWidth, const GWKBox &box,
+                              float *pafCounts, int nBinsOffset)
+{
+    GPtrDiff_t nRow = box.nX0 + static_cast<GPtrDiff_t>(box.nY0) * nWidth;
+    for (int iY = box.nY0; iY < box.nY1; iY++, nRow += nWidth)
+    {
+        for (int i = 0; i < box.nX1 - box.nX0; i++)
+            pafCounts[pSrc[nRow + i] + nBinsOffset] = 0;
+    }
+}
+
+#define GWK_BOX_TYPES(CALL)                                                    \
+    switch (poWK->eWorkingDataType)                                            \
+    {                                                                          \
+        case GDT_Byte:                                                        \
+            CALL(GByte);                                                       \
+            break;                                                             \
+        case GDT_Int8:                                                         \
+            CALL(GInt8);                                                       \
+            break;                                                             \
+        case GDT_UInt16:                                                       \
+            CALL(GUInt16);                                                     \
+            break;                                                             \
+        case GDT_Int16:                                                        \
+            CALL(GInt16);                                                      \
+            break;                                                             \
+        default:                                                               \
+            CPLAssert(false);                                                  \
+            break;                                                             \
+    }
+
 static void GWKAverageOrModeThread(void *pData)
 {
     GWKJobStruct *psJob = static_cast<GWKJobStruct *>(pData);
@@ -7432,6 +7609,13 @@ static void GWKAverageOrModeThread(void *pData)
         !CPLTestBool(CSLFetchNameValueDef(poWK->papszWarpOptions,
                                           "UNIFIED_SRC_NODATA", "FALSE"));
 
+    const bool bBoxTypes = !poWK->pafUnifiedSrcDensity &&
+                           (poWK->eWorkingDataType == GDT_Byte ||
+                            poWK->eWorkingDataType == GDT_Int8 ||
+                            poWK->eWorkingDataType == GDT_UInt16 ||
+                            poWK->eWorkingDataType == GDT_Int16 ||
+                            (poWK->eWorkingDataType == GDT_Float32 &&
+                             poWK->eResample == GRA_Average));
     const int nDstXSize = poWK->nDstXSize;
     const int nSrcXSize = poWK->nSrcXSize;
 
@@ -7515,7 +7699,7 @@ static void GWKAverageOrModeThread(void *pData)
         if (nBins)
         {
             pafCounts =
-                static_cast<float *>(VSI_MALLOC_VERBOSE(nBins * sizeof(float)));
+                static_cast<float *>(VSI_CALLOC_VERBOSE(nBins, sizeof(float)));
             if (pafCounts == nullptr)
                 return;
         }
@@ -7797,9 +7981,61 @@ static void GWKAverageOrModeThread(void *pData)
                 /* --------------------------------------------------------------------
                  */
 
+                const GUInt32 *panBoxValid =
+                    poWK->papanBandSrcValid ? poWK->papanBandSrcValid[iBand]
+                                            : nullptr;
+                // Two masks at once, or a box over the antimeridian: the long way
+                const bool bBox = bBoxTypes && !bWrapOverX &&
+                                  !(panBoxValid && poWK->panUnifiedSrcValid);
+                GWKBox box{};
+                if (bBox)
+                {
+                    if (!panBoxValid)
+                        panBoxValid = poWK->panUnifiedSrcValid;
+                    box.nX0 = iSrcXMin;
+                    box.nX1 = iSrcXMax;
+                    box.nY0 = iSrcYMin;
+                    box.nY1 = iSrcYMax;
+                    box.dfFirst = COMPUTE_WEIGHT(iSrcXMin, 1.0);
+                    box.dfLast = COMPUTE_WEIGHT((iSrcXMax - 1), 1.0);
+                    box.dfTop = COMPUTE_WEIGHT_Y(iSrcYMin);
+                    box.dfLow = COMPUTE_WEIGHT_Y((iSrcYMax - 1));
+                }
+                const bool bBoxEmpty =
+                    iSrcXMin >= iSrcXMax || iSrcYMin >= iSrcYMax;
+
                 // Loop over source lines and pixels - 3 possible algorithms.
 
-                if (poWK->eResample == GRA_Average)
+                bool bBoxDone = false;
+                if (poWK->eResample == GRA_Average && bBox && !bBoxEmpty &&
+                    !poWK->bApplyVerticalShift)
+                {
+                    bool bFound = false;
+#define GWK_CALL(T)                                                            \
+    bFound = GWKBoxAverage(                                                    \
+        reinterpret_cast<const T *>(poWK->papabySrcImage[iBand]), panBoxValid, \
+        nSrcXSize, box, dfValueReal)
+                    if (poWK->eWorkingDataType == GDT_Float32)
+                        GWK_CALL(float);
+                    else
+                        GWK_BOX_TYPES(GWK_CALL)
+#undef GWK_CALL
+                    // With infinities the running mean below says nan where a
+                    // sum says inf: leave these to it
+                    bBoxDone = !bFound || std::isfinite(dfValueReal);
+                    if (!bBoxDone)
+                        dfValueReal = 0.0;
+                    else if (bFound)
+                    {
+                        dfBandDensity = 1;
+                        bHasFoundDensity = true;
+                    }
+                }
+
+                if (bBoxDone)
+                {
+                }
+                else if (poWK->eResample == GRA_Average)
                 {
                     double dfTotalWeight = 0.0;
 
@@ -7944,9 +8180,21 @@ static void GWKAverageOrModeThread(void *pData)
                     int nMode = -1;
                     bool bHasSourceValues = false;
 
-                    memset(pafCounts, 0, nBins * sizeof(float));
+                    int nOneValue = -1;
+                    if (bBox && !bBoxEmpty)
+                    {
+#define GWK_CALL(T)                                                            \
+    nOneValue = GWKBoxHasOneValue(                                             \
+        reinterpret_cast<const T *>(poWK->papabySrcImage[iBand]), panBoxValid, \
+        nSrcXSize, box, nMode)
+                        GWK_BOX_TYPES(GWK_CALL)
+#undef GWK_CALL
+                        bHasSourceValues = nOneValue == 1;
+                    }
 
-                    for (int iSrcY = iSrcYMin; iSrcY < iSrcYMax; iSrcY++)
+                    // pafCounts is all 0 here
+                    for (int iSrcY = iSrcYMin;
+                         nOneValue < 0 && iSrcY < iSrcYMax; iSrcY++)
                     {
                         const double dfWeightY = COMPUTE_WEIGHT_Y(iSrcY);
                         iSrcOffset = iSrcXMin +
@@ -8002,6 +8250,20 @@ static void GWKAverageOrModeThread(void *pData)
                                 }
                             }
                         }
+                    }
+
+                    if (!bBox)
+                    {
+                        memset(pafCounts, 0, nBins * sizeof(float));
+                    }
+                    else if (nOneValue < 0 && !bBoxEmpty)
+                    {
+#define GWK_CALL(T)                                                            \
+    GWKBoxClearCounts(                                                         \
+        reinterpret_cast<const T *>(poWK->papabySrcImage[iBand]), nSrcXSize,   \
+        box, pafCounts, nBinsOffset)
+                        GWK_BOX_TYPES(GWK_CALL)
+#undef GWK_CALL
                     }
 
                     if (bHasSourceValues)
