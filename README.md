@@ -1,6 +1,27 @@
 GDAL - Geospatial Data Abstraction Library
 ====
 
+> **This is a fork of [OSGeo/gdal](https://github.com/OSGeo/gdal) with faster `average` and `mode` resampling in the warper.** It is not the official version: for that, and for its documentation and support, go there.
+>
+> This tag is GDAL 3.12.2 with the change; `master` has it on GDAL's development version. One file differs, `alg/gdalwarpkernel.cpp`. Measured against OSGeo/gdal `89cbb9b` on x86-64 Linux (Ryzen 7 5700X, gcc, Release), user time of the whole `gdalwarp`, least of 5 runs (`mode` on 16-bit integers: one run):
+>
+> | `gdalwarp` | before | after | |
+> |---|---|---|---|
+> | `-r average`, UInt16, 10 to 30 m | 0.52 s | 0.25 s | 2.1x faster |
+> | `-r average`, UInt16, 10 to 250 m | 0.23 s | 0.08 s | 3.1x faster |
+> | `-r average`, Float32, 30 to 90 m | 0.18 s | 0.09 s | 1.9x faster |
+> | `-r mode`, Byte classes, 20 to 60 m | 0.67 s | 0.32 s | 2.1x faster |
+> | `-r mode`, UInt16, 10 to 30 m | 0.59 s | 0.09 s | 6.5x faster |
+> | `-r mode`, Int16, 10 to 30 m | 8.71 s | 0.90 s | 9.7x faster |
+>
+> What changed: `average` takes a weighted sum and divides once for each target pixel, not once for each source pixel; `mode` clears only the entries of its table that it used, and is done at once with a box that holds a single value.
+>
+> It applies to 8 and 16-bit integers, and for `average` to Float32. Other types, densities and boxes over the antimeridian go the original way, and so do the other resampling methods.
+>
+> The pixels were the same in nearly all of the cases compared. The exceptions are exact ties in `average`, where the last digit can differ: 24 of 9.4 million pixels in one UInt16 case (by 1), 2,479 of 3.2 million in one Float32 case and 3 of 1 million in another (by 0.00003).
+>
+> GDAL's own test suite (`autotest`) has not been run on this change, and neither it nor the times were checked on arm64.
+
 [![Build Status](https://github.com/OSGeo/gdal/actions/workflows/linux_build.yml/badge.svg)](https://github.com/osgeo/gdal/actions?query=workflow%3A%22Linux+Builds%22+branch%3Amaster)
 [![Build Status](https://github.com/OSGeo/gdal/actions/workflows/macos.yml/badge.svg)](https://github.com/osgeo/gdal/actions?query=workflow%3A%22MacOS+build%22+branch%3Amaster)
 [![Build Status](https://github.com/OSGeo/gdal/actions/workflows/windows_build.yml/badge.svg)](https://github.com/osgeo/gdal/actions?query=workflow%3A%22Windows+builds%22+branch%3Amaster)
